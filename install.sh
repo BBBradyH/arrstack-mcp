@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+#
+# media-mcp one-line installer
+# Run on a fresh VLAN 20 LXC (Debian/Ubuntu) as root:
+#
+#   curl -fsSL https://raw.githubusercontent.com/YOURUSER/media-mcp/main/install.sh | bash
+#
+# or, if you've cloned the repo locally:
+#
+#   sudo bash install.sh
+#
+# It: installs deps, creates a service user, sets up a venv, interactively
+# collects your six services' credentials, writes a locked-down .env, installs
+# and starts a systemd unit, and verifies the server is listening.
+#
+set -euo pipefail
+
+# ── Config ──────────────────────────────────────────────────────────────────
+INSTALL_DIR="/opt/media-mcp"
+SERVICE_USER="media"
+SERVICE_NAME="media-mcp"
+# Where to pull media_mcp.py from if it isn't beside this script. Point this at
+# your repo's raw URL for the app file.
+APP_RAW_URL="${MEDIA_MCP_APP_URL:-https://raw.githubusercontent.com/YOURUSER/media-mcp/main/media_mcp.py}"
+
+# ── Pretty output ───────────────────────────────────────────────────────────
+c_g() { printf '\033[0;32m%s\033[0m\n' "$*"; }   # green
+c_y() { printf '\033[0;33m%s\033[0m\n' "$*"; }   # yellow
+c_r() { printf '\033[0;31m%s\033[0m\n' "$*"; }   # red
+c_b() { printf '\033[1;36m%s\033[0m\n' "$*"; }   # bold cyan
+
+die() { c_r "✗ $*"; exit 1; }
+
+# ── Preconditions ───────────────────────────────────────────────────────────
+[ "$(id -u)" -eq 0 ] || die "Run as root (sudo bash install.sh)."
+
+c_b "─────────────────────────────────────────────"
+c_b "  media-mcp installer"
+c_b "─────────────────────────────────────────────"
+echo
+
+# ── System deps ─────────────────────────────────────────────────────────────
+c_y "→ Installing system packages (python3, venv, curl)…"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq python3 python3-venv python3-pip curl >/dev/null
+c_g "✓ System packages ready"
+
+# ── Service user ────────────────────────────────────────────────────────────
+if ! id "$SERVICE_USER" &>/dev/null; then
+  c_y "→ Creating service user '$SERVICE_USER'…"
+  adduser --system --group --home "$INSTALL_DIR" --no-create-home "$SERVICE_USER"
+  c_g "✓ User created"
+else
+  c_g "✓ User '$SERVICE_USER' already exists"
+fi
+
+mkdir -p "$INSTALL_DIR"
+
+# ── Fetch the app file ──────────────────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /tmp)"
+if [ -f "${SCRIPT_DIR}/media_mcp.py" ]; then
+  c_y "→ Using local media_mcp.py"
+  cp "${SCRIPT_DIR}/media_mcp.py" "${INSTALL_DIR}/media_mcp.py"
+else
+  c_y "→ Downloading media_mcp.py…"
+  curl -fsSL "$APP_RAW_URL" -o "${INSTALL_DIR}/media_mcp.py" \
+    || die "Could not fetch media_mcp.py. Set MEDIA_MCP_APP_URL or place the file beside this script."
+fi
+c_g "✓ Application file in place"
+
+# ── Python venv + deps ──────────────────────────────────────────────────────
+c_y "→ Creating virtualenv and installing Python deps…"
+python3 -m venv "${INSTALL_DIR}/venv"
+"${INSTALL_DIR}/venv/bin/pip" install --quiet --upgrade pip
+"${INSTALL_DIR}/venv/bin/pip" install --quiet 'fastmcp>=3.4.0' 'httpx>=0.28.0' 'python-dotenv>=1.0.0'
+c_g "✓ Python environment ready"
+
+# ── Interactive config ──────────────────────────────────────────────────────
+# Read prompts from the controlling terminal even when piped via curl | bash.
+if [ -e /dev/tty ]; then exec 3</dev/tty; else exec 3<&0; fi
+ask()      { local p="$1" d="${2:-}" v; printf '%s' "$p" > /dev/tty; read -r v <&3; echo "${v:-$d}"; }
+ask_secret(){ local p="$1" v; printf '%s' "$p" > /dev/tty; read -rs v <&3; echo "" > /dev/tty; echo "$v"; }
+
+echo
+c_b "─── Service configuration ───"
+c_y "Enter each service's details. Press Enter to accept [defaults]."
+c_y "All *arr/qBit/SAB services are on VLAN 20 — use their 10.10.20.x IPs."
+echo
+
+c_b "Radarr (movies)"
+RADARR_URL=$(ask "  URL [http://10.10.20.10:7878]: " "http://10.10.20.10:7878")
+RADARR_API_KEY=$(ask_secret "  API key: ")
+
+echo
+c_b "Sonarr (TV)"
+SONARR_URL=$(ask "  URL [http://10.10.20.10:8989]: " "http://10.10.20.10:8989")
+SONARR_API_KEY=$(ask_secret "  API key: ")
+
+echo
+c_b "qBittorrent (torrents — Web UI login, not an API key)"
+QBIT_URL=$(ask "  URL [http://10.10.20.10:8080]: " "http://10.10.20.10:8080")
+QBIT_USER=$(ask "  Username [admin]: " "admin")
+QBIT_PASS=$(ask_secret "  Password: ")
+
+echo
+c_b "SABnzbd (usenet)"
+SAB_URL=$(ask "  URL [http://10.10.20.10:8081]: " "http://10.10.20.10:8081")
+SAB_API_KEY=$(ask_secret "  API key: ")
+
+echo
+c_b "Jellyfin (library — on the RTX 5070 box, NOT VLAN 20)"
+JELLYFIN_URL=$(ask "  URL [http://10.10.50.10:8096]: " "http://10.10.50.10:8096")
+JELLYFIN_API_KEY=$(ask_secret "  API key: ")
+
+echo
+c_b "TMDB (movie disambiguation — free key from themoviedb.org)"
+TMDB_API_KEY=$(ask_secret "  API key: ")
+
+echo
+c_b "Server bind"
+MCP_PORT=$(ask "  Port to expose to Hermes [8770]: " "8770")
+
+exec 3<&-
+
+# ── Write .env ──────────────────────────────────────────────────────────────
+c_y "→ Writing ${INSTALL_DIR}/.env (chmod 600)…"
+cat > "${INSTALL_DIR}/.env" <<EOF
+# Generated by media-mcp installer $(date -Iseconds)
+RADARR_URL=${RADARR_URL}
+RADARR_API_KEY=${RADARR_API_KEY}
+RADARR_QUALITY_PROFILE_ID=
+RADARR_ROOT_FOLDER=
+
+SONARR_URL=${SONARR_URL}
+SONARR_API_KEY=${SONARR_API_KEY}
+SONARR_QUALITY_PROFILE_ID=
+SONARR_ROOT_FOLDER=
+
+QBIT_URL=${QBIT_URL}
+QBIT_USER=${QBIT_USER}
+QBIT_PASS=${QBIT_PASS}
+
+SAB_URL=${SAB_URL}
+SAB_API_KEY=${SAB_API_KEY}
+
+JELLYFIN_URL=${JELLYFIN_URL}
+JELLYFIN_API_KEY=${JELLYFIN_API_KEY}
+
+TMDB_API_KEY=${TMDB_API_KEY}
+TVDB_API_KEY=
+
+MCP_HOST=0.0.0.0
+MCP_PORT=${MCP_PORT}
+HTTP_TIMEOUT=30
+EOF
+chmod 600 "${INSTALL_DIR}/.env"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
+c_g "✓ Config written and locked down"
+
+# ── systemd unit ────────────────────────────────────────────────────────────
+c_y "→ Installing systemd service…"
+cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=media-mcp (ARR stack MCP server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+WorkingDirectory=${INSTALL_DIR}
+EnvironmentFile=${INSTALL_DIR}/.env
+ExecStart=${INSTALL_DIR}/venv/bin/python ${INSTALL_DIR}/media_mcp.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1
+c_g "✓ Service installed and started"
+
+# ── Verify ──────────────────────────────────────────────────────────────────
+c_y "→ Verifying the server is up…"
+sleep 3
+if systemctl is-active --quiet "$SERVICE_NAME"; then
+  code=$(curl -s -o /dev/null -w "%{http_code}" \
+    -X POST "http://127.0.0.1:${MCP_PORT}/mcp" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"installer","version":"1"}}}' \
+    2>/dev/null || echo "000")
+  if [ "$code" = "200" ]; then
+    c_g "✓ Server responding on :${MCP_PORT} (MCP handshake OK)"
+  else
+    c_y "⚠ Service is running but the MCP endpoint returned HTTP ${code}."
+    c_y "  Check logs: journalctl -u ${SERVICE_NAME} -n 30"
+  fi
+else
+  c_r "✗ Service failed to start. Logs:"
+  journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+  exit 1
+fi
+
+# ── Done ────────────────────────────────────────────────────────────────────
+IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+echo
+c_b "─────────────────────────────────────────────"
+c_g "  media-mcp installed and running"
+c_b "─────────────────────────────────────────────"
+echo
+echo "  Endpoint:  http://${IP:-<this-lxc-ip>}:${MCP_PORT}/mcp"
+echo
+echo "  Next steps:"
+echo "   1. Firewall: allow Hermes (10.10.0.120) → ${IP:-<ip>}:${MCP_PORT}"
+echo "      and allow this LXC → Jellyfin on the RTX box."
+echo "   2. Hermes dashboard → MCP → Add server:"
+echo "        Type: HTTP / SSE (URL)"
+echo "        URL:  http://${IP:-<ip>}:${MCP_PORT}/mcp"
+echo "      Test (should list 7 tools) → Enable."
+echo "   3. Gate request_movie / request_show for approval;"
+echo "      auto-approve the read tools."
+echo
+echo "  Manage:  systemctl {status|restart|stop} ${SERVICE_NAME}"
+echo "  Logs:    journalctl -u ${SERVICE_NAME} -f"
+echo "  Edit:    nano ${INSTALL_DIR}/.env  &&  systemctl restart ${SERVICE_NAME}"
+echo

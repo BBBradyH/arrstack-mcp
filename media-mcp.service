@@ -1,0 +1,17 @@
+[Unit]
+Description=media-mcp (ARR stack MCP server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=media
+WorkingDirectory=/opt/media-mcp
+# Load .env into the process environment (systemd reads KEY=VALUE lines):
+EnvironmentFile=/opt/media-mcp/.env
+ExecStart=/opt/media-mcp/venv/bin/python /opt/media-mcp/media_mcp.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
